@@ -1,0 +1,82 @@
+# Builds and publishes www.tassomusic.org.
+#
+# This replaces GitHub Pages' standard branch build so that the cadence
+# browser's data (analysis/cadences/data, not in git) is regenerated from
+# the scores on every build: the tasso-scores corpus and humlib (master)
+# are cloned, humlib's autocadence is built, and bin/makeData runs before
+# Jekyll.  The site itself is built with actions/jekyll-build-pages, the
+# builder of the standard branch build, so it is the same as before.
+#
+# Requires Settings > Pages > Build and deployment > Source: GitHub Actions.
+
+name: Build and deploy the website
+
+on:
+  push:
+    branches: [gh-pages]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# One deployment at a time; a newer push waits rather than cancelling one
+# that is publishing.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # humlib takes minutes to compile, so its built checkout is kept
+      # until its master branch moves.
+      - name: Find the humlib commit
+        id: humlib
+        run: |
+          sha=$(git ls-remote https://github.com/craigsapp/humlib.git refs/heads/master | cut -f1)
+          test -n "$sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the humlib build
+        id: humlib-cache
+        uses: actions/cache@v6
+        with:
+          path: .cache/humlib
+          key: humlib-${{ steps.humlib.outputs.sha }}
+
+      - name: Clone the corpus and build autocadence
+        run: |
+          if [ "${{ steps.humlib-cache.outputs.cache-hit }}" = "true" ]; then
+            make -C analysis/cadences corpus
+          else
+            make -j"$(nproc)" -C analysis/cadences update
+          fi
+
+      - name: Generate the cadence data
+        run: make -C analysis/cadences data
+
+      - uses: actions/configure-pages@v6
+
+      - name: Build the site with Jekyll
+        uses: actions/jekyll-build-pages@v1
+        with:
+          source: ./
+          destination: ./_site
+
+      - uses: actions/upload-pages-artifact@v5
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Publish to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

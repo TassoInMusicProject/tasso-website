@@ -1,0 +1,671 @@
+<script>
+// vim: ts=3
+//
+// Cadence browser: steps through the places where a cadence label occurs
+// in the corpus and draws each one with verovio, from the data generated
+// by bin/makeData (see the Makefile in this directory).
+//
+
+(() => {
+"use strict";
+
+const DATA_URL = "{{site.cadence_data_url}}/";
+const VEROVIO_URL = "https://verovio-script.humdrum.org/scripts/verovio-toolkit-wasm.js";
+const VEROVIO_OPTIONS = {
+	breaks: "none",
+	adjustPageHeight: true,
+	adjustPageWidth: true,
+	header: "none",
+	footer: "none",
+	scale: 38,
+	pageMarginTop: 40,
+	pageMarginBottom: 20,
+	pageMarginLeft: 20,
+	pageMarginRight: 40,
+};
+const DEFAULT_CONTEXT = 2;  // measures shown before and after the cadence
+const DEFAULT_LABEL = "Strong Authentic";  // cadence type shown on arrival
+const CACHED_SCORES = 8;    // scores kept in memory
+
+// Menus that keep the scores whose index.json field equals the chosen
+// value, and the URL hash parameter of each.
+const MENU_FILTERS = {
+	clefs: "clefs",
+	keysig: "key",
+	composer: "composer",
+	final: "final",
+	genre: "genre",
+};
+const CONTINUO_VALUES = ["", "with", "without"];
+
+const state = {
+	index: null,             // data/index.json
+	label: "",               // chosen cadence label
+	completeOnly: true,      // leave out incomplete scores
+	filters: emptyFilters(), // the other score filters
+	yearBounds: [0, 0],      // earliest and latest year in the index
+	allowed: new Set(),      // ids of the scores that pass the filters
+	context: DEFAULT_CONTEXT,
+	stops: [],               // places of the label: [id, measure index, measure number, count]
+	position: 0,             // index in stops
+	request: 0,              // incremented by each render, so stale renders stop
+};
+
+const scores = new Map();   // score id -> promise of data/<id>.json, oldest first
+let toolkitReady = null;    // promise of the verovio toolkit
+let toolkitLoaded = false;
+let loadedScore = null;     // id of the score loaded into the toolkit
+
+let form, statusElement, figure;
+
+document.addEventListener("DOMContentLoaded", start);
+
+
+
+//////////////////////////////
+//
+// start -- Load verovio and the cadence index, then show the place given
+//     in the URL hash, if any.
+//
+
+async function start() {
+	form = document.getElementById("cadence-browser");
+	statusElement = document.getElementById("cadence-status");
+	figure = document.getElementById("cadence-figure");
+
+	toolkitReady = loadVerovio();
+	toolkitReady.catch(() => {});  // reported when a score is drawn
+
+	try {
+		state.index = await fetchJson("index.json");
+	} catch (err) {
+		setStatus(`The cadence index could not be loaded: ${err.message}`);
+		return;
+	}
+	showProvenance();
+	setUpFilters();
+	listen();
+	applyHash();
+}
+
+
+
+//////////////////////////////
+//
+// loadVerovio -- Add the verovio toolkit script to the page.  Its load
+//     event fires right after the script runs, before its WebAssembly
+//     module can finish compiling, so the hook below is always set in time.
+//
+
+function loadVerovio() {
+	return new Promise((resolve, reject) => {
+		const script = document.createElement("script");
+		script.src = VEROVIO_URL;
+		script.addEventListener("load", () => {
+			verovio.module.onRuntimeInitialized = () => {
+				const tk = new verovio.toolkit();
+				tk.setOptions(VEROVIO_OPTIONS);
+				toolkitLoaded = true;
+				resolve(tk);
+			};
+		});
+		script.addEventListener("error", () => reject(new Error("verovio could not be loaded")));
+		document.head.append(script);
+	});
+}
+
+
+
+//////////////////////////////
+//
+// Data access
+//
+
+async function fetchJson(name) {
+	const response = await fetch(DATA_URL + name);
+	if (!response.ok) {
+		throw new Error(`${name}: ${response.status} ${response.statusText}`);
+	}
+	return response.json();
+}
+
+
+// loadScore -- Fetch data/<id>.json, keeping the most recently used scores.
+
+function loadScore(id) {
+	let promise = scores.get(id);
+	if (promise) {
+		scores.delete(id);
+	} else {
+		promise = fetchJson(`${encodeURIComponent(id)}.json`);
+		promise.catch(() => scores.delete(id));
+	}
+	scores.set(id, promise);
+	while (scores.size > CACHED_SCORES) {
+		scores.delete(scores.keys().next().value);
+	}
+	return promise;
+}
+
+
+// stopsFor -- Places of a cadence label in the chosen scores.
+
+function stopsFor(label) {
+	const entry = state.index.labels.find((item) => item.label === label);
+	if (!entry) {
+		return [];
+	}
+	return entry.stops.filter(([id]) => state.allowed.has(id));
+}
+
+
+
+//////////////////////////////
+//
+// Score filters
+//
+
+function emptyFilters() {
+	return {
+		years: null,          // [from, to], or null for every year
+		clefs: "",
+		keysig: "",
+		composer: "",
+		final: "",
+		genre: "",
+		continuo: "",         // "", "with" or "without"
+	};
+}
+
+
+// setUpFilters -- Fill the filter menus and the year slider from the
+//     scores in the index.
+
+function setUpFilters() {
+	const pieces = Object.values(state.index.pieces);
+	const years = pieces.map((piece) => piece.year).filter(Number.isInteger);
+	state.yearBounds = years.length
+		? [Math.min(...years), Math.max(...years)]
+		: [0, 0];
+
+	const {yearFrom, yearTo} = form.elements;
+	for (const input of [yearFrom, yearTo]) {
+		input.min = state.yearBounds[0];
+		input.max = state.yearBounds[1];
+		input.step = 1;
+	}
+
+	const values = (field) => [...new Set(pieces.map((piece) => piece[field])
+		.filter((value) => typeof value === "string" && value))];
+	const byText = (a, b) => a.localeCompare(b);
+	const clefCount = (clefs) => clefs.split(",").length;
+	fillMenu("clefs", values("clefs")
+		.sort((a, b) => clefCount(a) - clefCount(b) || byText(a, b)));
+	fillMenu("keysig", values("keysig")
+		.sort((a, b) => (a === "none" ? -1 : b === "none" ? 1 : byText(a, b))));
+	fillMenu("composer", values("composer").sort(byText));
+	fillMenu("final", values("final")
+		.sort((a, b) => (a === "?") - (b === "?") || byText(a, b)));
+	const genreCount = new Map();
+	for (const piece of pieces) {
+		genreCount.set(piece.genre, (genreCount.get(piece.genre) || 0) + 1);
+	}
+	fillMenu("genre", values("genre")
+		.sort((a, b) => genreCount.get(b) - genreCount.get(a) || byText(a, b)));
+
+	form.querySelector("fieldset.cadence-filters").disabled = false;
+}
+
+
+// fillMenu -- Put the values after the menu's first ("any …") option.
+
+const MENU_TEXT = {keysig: {none: "no key signature"}};
+
+function fillMenu(name, values) {
+	const select = form.elements[name];
+	const text = MENU_TEXT[name] || {};
+	const options = values.map((value) => new Option(text[value] || value, value));
+	select.replaceChildren(select.options[0], ...options);
+}
+
+
+// matches -- Whether a score passes the filters.
+
+function matches(piece) {
+	const {filters} = state;
+	if (state.completeOnly && !piece.complete) {
+		return false;
+	}
+	for (const field of Object.keys(MENU_FILTERS)) {
+		if (filters[field] && piece[field] !== filters[field]) {
+			return false;
+		}
+	}
+	if (filters.continuo && piece.continuo !== (filters.continuo === "with")) {
+		return false;
+	}
+	if (filters.years) {
+		const [from, to] = filters.years;
+		if (!Number.isInteger(piece.year) || piece.year < from || piece.year > to) {
+			return false;
+		}
+	}
+	return true;
+}
+
+
+function updateAllowed() {
+	const pieces = state.index.pieces;
+	state.allowed = new Set(Object.keys(pieces).filter((id) => matches(pieces[id])));
+	const total = Object.keys(pieces).length;
+	form.elements.scoreCount.value = state.allowed.size === total
+		? `All ${total} scores`
+		: `${state.allowed.size} of ${total} scores`;
+}
+
+
+// setYears -- Set the year filter to the years between a and b (in
+//     either order), within the bounds of the index.  The full range
+//     means every year, including unknown ones.
+
+function setYears(a, b) {
+	const [min, max] = state.yearBounds;
+	const clamp = (year) => Math.min(Math.max(year, min), max);
+	const from = clamp(Math.min(a, b));
+	const to = clamp(Math.max(a, b));
+	state.filters.years = (from === min && to === max) ? null : [from, to];
+	showYearRange();
+}
+
+
+// showYears -- Put the slider's thumbs at the ends of the year filter.
+
+function showYears() {
+	const {yearFrom, yearTo} = form.elements;
+	[yearFrom.value, yearTo.value] = state.filters.years || state.yearBounds;
+	showYearRange();
+}
+
+
+function showYearRange() {
+	const [from, to] = state.filters.years || state.yearBounds;
+	const [min, max] = state.yearBounds;
+	form.elements.years.value = from === to ? `${from}` : `${from}–${to}`;
+	const percent = (year) => (max > min ? (year - min) / (max - min) * 100 : 0);
+	const slider = form.elements.yearFrom.parentElement;
+	slider.style.setProperty("--from", `${percent(from)}%`);
+	slider.style.setProperty("--to", `${percent(to)}%`);
+}
+
+
+// showFilters -- Set the filter controls from the state.
+
+function showFilters() {
+	for (const field of Object.keys(MENU_FILTERS)) {
+		form.elements[field].value = state.filters[field];
+	}
+	form.elements.continuo.value = state.filters.continuo;
+	form.elements.complete.checked = state.completeOnly;
+	showYears();
+}
+
+
+// refilter -- Apply changed filters, staying on the same place if it is
+//     still in the list.
+
+function refilter() {
+	const current = state.stops[state.position];
+	updateAllowed();
+	fillLabels();
+	state.stops = stopsFor(state.label);
+	const position = current
+		? state.stops.findIndex(([id, index]) => id === current[0] && index === current[1])
+		: 0;
+	chooseStops(position);
+	render();
+}
+
+
+
+//////////////////////////////
+//
+// Controls
+//
+
+function listen() {
+	const {label, context, complete, yearFrom, yearTo, continuo, reset,
+			previous, next} = form.elements;
+
+	form.addEventListener("submit", (event) => event.preventDefault());
+
+	label.addEventListener("change", () => {
+		state.label = label.value;
+		chooseStops(0);
+		render();
+	});
+
+	complete.addEventListener("change", () => {
+		state.completeOnly = complete.checked;
+		refilter();
+	});
+
+	for (const field of Object.keys(MENU_FILTERS)) {
+		const select = form.elements[field];
+		select.addEventListener("change", () => {
+			state.filters[field] = select.value;
+			refilter();
+		});
+	}
+
+	continuo.addEventListener("change", () => {
+		state.filters.continuo = continuo.value;
+		refilter();
+	});
+
+	// The thumbs may pass each other: the years are those between them.
+	// The years shown follow the thumbs while they move, and the scores
+	// are filtered when one is let go (or moved with the keyboard).
+	for (const input of [yearFrom, yearTo]) {
+		input.addEventListener("input", () => {
+			setYears(Number(yearFrom.value), Number(yearTo.value));
+		});
+		input.addEventListener("change", refilter);
+	}
+
+	reset.addEventListener("click", () => {
+		state.filters = emptyFilters();
+		state.completeOnly = true;
+		showFilters();
+		refilter();
+	});
+
+	context.addEventListener("input", () => {
+		const value = Number(context.value);
+		if (validContext(value) && value !== state.context) {
+			state.context = value;
+			render();
+		}
+	});
+	context.addEventListener("change", () => {
+		context.value = state.context;
+	});
+
+	previous.addEventListener("click", () => step(-1));
+	next.addEventListener("click", () => step(1));
+
+	document.addEventListener("keydown", (event) => {
+		if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+			return;
+		}
+		if (event.target.closest("input, select, textarea")) {
+			return;
+		}
+		if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+			event.preventDefault();
+			step(event.key === "ArrowLeft" ? -1 : 1);
+		}
+	});
+
+	window.addEventListener("hashchange", applyHash);
+}
+
+
+function validContext(value) {
+	const input = form.elements.context;
+	return Number.isInteger(value) && value >= Number(input.min) && value <= Number(input.max);
+}
+
+
+// fillLabels -- List the cadence labels, most frequent first, with their
+//     number of places in the chosen scores.
+
+function fillLabels() {
+	const select = form.elements.label;
+	const labels = state.index.labels
+		.map(({label}) => ({label, count: stopsFor(label).length}))
+		.sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+	const options = labels.map(({label, count}) => {
+		const option = new Option(`${label} (${count})`, label);
+		option.disabled = count === 0;
+		return option;
+	});
+	select.replaceChildren(...options);
+	select.value = state.label;
+	select.disabled = false;
+}
+
+
+// chooseStops -- Collect the places of the chosen label and go to one.
+
+function chooseStops(position) {
+	state.stops = state.label ? stopsFor(state.label) : [];
+	const last = Math.max(0, state.stops.length - 1);
+	state.position = Number.isInteger(position) ? Math.min(Math.max(position, 0), last) : 0;
+}
+
+
+function step(delta) {
+	const position = state.position + delta;
+	if (position >= 0 && position < state.stops.length) {
+		state.position = position;
+		render();
+	}
+}
+
+
+
+//////////////////////////////
+//
+// URL hash: #label=…&n=…&context=…&complete=0&years=1580-1600&clefs=…
+//     &key=…&composer=…&final=…&genre=…&bc=with
+//
+
+function applyHash() {
+	const params = new URLSearchParams(location.hash.slice(1));
+	const label = params.get("label") || "";
+	state.label = state.index.labels.some((item) => item.label === label) ? label : defaultLabel();
+	state.completeOnly = params.get("complete") !== "0";
+	const context = Number(params.get("context") ?? DEFAULT_CONTEXT);
+	state.context = validContext(context) ? context : DEFAULT_CONTEXT;
+
+	state.filters = emptyFilters();
+	for (const [field, param] of Object.entries(MENU_FILTERS)) {
+		// A value that is not in the menu is dropped.
+		const select = form.elements[field];
+		select.value = params.get(param) || "";
+		state.filters[field] = select.value;
+	}
+	const continuo = params.get("bc") || "";
+	state.filters.continuo = CONTINUO_VALUES.includes(continuo) ? continuo : "";
+	const years = (params.get("years") || "").match(/^(\d+)-(\d+)$/);
+	if (years) {
+		setYears(Number(years[1]), Number(years[2]));
+	}
+
+	showFilters();
+	form.elements.context.value = state.context;
+	updateAllowed();
+	fillLabels();
+	chooseStops(Number(params.get("n")) - 1);
+	render();
+}
+
+
+// defaultLabel -- DEFAULT_LABEL, or the most frequent label if the index
+//     does not have it.
+
+function defaultLabel() {
+	const {labels} = state.index;
+	if (labels.some((item) => item.label === DEFAULT_LABEL)) {
+		return DEFAULT_LABEL;
+	}
+	const most = labels.reduce((a, b) => (b.stops.length > a.stops.length ? b : a), labels[0]);
+	return most ? most.label : "";
+}
+
+
+function writeHash() {
+	const params = new URLSearchParams();
+	if (state.label) {
+		params.set("label", state.label);
+		params.set("n", state.position + 1);
+	}
+	if (state.context !== DEFAULT_CONTEXT) {
+		params.set("context", state.context);
+	}
+	if (!state.completeOnly) {
+		params.set("complete", "0");
+	}
+	if (state.filters.years) {
+		params.set("years", state.filters.years.join("-"));
+	}
+	for (const [field, param] of Object.entries(MENU_FILTERS)) {
+		if (state.filters[field]) {
+			params.set(param, state.filters[field]);
+		}
+	}
+	if (state.filters.continuo) {
+		params.set("bc", state.filters.continuo);
+	}
+	const hash = params.toString();
+	history.replaceState(null, "", hash ? `#${hash}` : location.pathname + location.search);
+}
+
+
+
+//////////////////////////////
+//
+// render -- Draw the current place: the measure with the cadence label and
+//     state.context measures on either side (fewer at the ends of a score).
+//
+
+async function render() {
+	const request = ++state.request;
+	showPosition();
+	writeHash();
+
+	const stop = state.stops[state.position];
+	if (!stop) {
+		figure.hidden = true;
+		setStatus(state.label
+			? "This cadence type does not occur in the chosen scores."
+			: "No cadences were found in the corpus.");
+		return;
+	}
+	const [id, index, number, count] = stop;
+
+	setStatus(toolkitLoaded ? "Loading the score…" : "Loading the music notation software…");
+	let score, tk;
+	try {
+		[score, tk] = await Promise.all([loadScore(id), toolkitReady]);
+	} catch (err) {
+		if (request === state.request) {
+			setStatus(`The score could not be shown: ${err.message}`);
+		}
+		return;
+	}
+	if (request !== state.request) {
+		return;
+	}
+
+	const measures = score.measures;
+	const first = Math.max(0, index - state.context);
+	const last = Math.min(measures.length - 1, index + state.context);
+	try {
+		if (loadedScore !== id) {
+			loadedScore = null;
+			tk.loadData(score.humdrum);
+			loadedScore = id;
+		}
+		tk.select({start: measures[first][1], end: measures[last][2]});
+		tk.redoLayout();
+		showScore(tk.renderToSVG(1));
+	} catch (err) {
+		loadedScore = null;
+		setStatus(`The score could not be drawn: ${err}`);
+		return;
+	}
+	showCaption(id, number, count, measures[first][0], measures[last][0]);
+	figure.hidden = false;
+	setStatus("");
+
+	// Fetch the next score ahead of time.
+	const following = state.stops[state.position + 1];
+	if (following && following[0] !== id) {
+		loadScore(following[0]);
+	}
+}
+
+
+function showPosition() {
+	const {position, previous, next} = form.elements;
+	const total = state.stops.length;
+	position.value = total ? `${state.position + 1} of ${total}` : "–";
+	previous.disabled = state.position <= 0;
+	next.disabled = state.position >= total - 1;
+}
+
+
+// showScore -- Insert the SVG, letting it shrink to the width of the page.
+
+function showScore(svgText) {
+	const container = figure.querySelector(".cadence-score");
+	container.innerHTML = svgText;
+	const svg = container.querySelector("svg");
+	if (!svg) {
+		return;
+	}
+	const width = parseFloat(svg.getAttribute("width"));
+	const height = parseFloat(svg.getAttribute("height"));
+	if (width && height) {
+		svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+		svg.removeAttribute("width");
+		svg.removeAttribute("height");
+		svg.style.width = `${width}px`;
+	}
+	svg.setAttribute("role", "img");
+	svg.setAttribute("aria-label", "Music notation of the cadence");
+}
+
+
+function showCaption(id, number, count, firstNumber, lastNumber) {
+	const piece = state.index.pieces[id];
+	const caption = figure.querySelector(".cadence-caption");
+
+	const link = document.createElement("a");
+	// The work page runs the filter= parameter through its verovio, so the
+	// score opens with its own autocadence analysis.
+	link.href = `/work/?id=${encodeURIComponent(id)}&filter=autocadence`;
+	const title = document.createElement("cite");
+	title.textContent = piece.title || id;
+	link.append(title);
+
+	const details = [piece.composer, id].filter(Boolean).join(", ");
+	const incomplete = piece.complete ? "" : " (incomplete score)";
+	const measure = (n) => Math.max(n, 0);  // humlib numbers a pickup -1
+	const range = firstNumber === lastNumber
+		? `m. ${measure(firstNumber)}`
+		: `mm. ${measure(firstNumber)}–${measure(lastNumber)}`;
+	let place = `${state.label} in m. ${measure(number)}`;
+	if (count > 1) {
+		place = `${count} ${state.label} cadences in m. ${measure(number)}`;
+	}
+
+	caption.replaceChildren(link, ` — ${details}${incomplete}`,
+		document.createElement("br"), `${place}; showing ${range}.`);
+}
+
+
+function showProvenance() {
+	document.getElementById("cadence-provenance").textContent =
+		`Cadences identified on ${state.index.generated} by humlib autocadence.`;
+}
+
+
+function setStatus(text) {
+	statusElement.textContent = text;
+	statusElement.hidden = !text;
+}
+
+})();
+</script>

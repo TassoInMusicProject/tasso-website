@@ -71,6 +71,10 @@ literary_manuscripts: "/data/indexes/literary-manuscripts.aton"
 
 sigla_list: "/data/support/sigla.aton"
 
+# cadence_data_url: location of the files that analysis/cadences/Makefile
+# generates for the cadence browser (/analysis/cadences).
+cadence_data_url: "/analysis/cadences/data"
+
 
 ### CSS variables ##########################################
 

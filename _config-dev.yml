@@ -1,0 +1,13 @@
+# Local development only:
+#   bundle exec jekyll serve --config _config.yml,_config-dev.yml
+#
+# GitHub Pages runs jekyll-default-layout, which gives Markdown pages
+# without a layout the "default" layout.  A plain Jekyll build does not,
+# so this does the same for Markdown pages only.  It must not match
+# every file: scripts/scripts-common.js and data/indexes/*.aton have
+# front matter too, and would be wrapped in the HTML layout.
+defaults:
+  - scope:
+      path: "**/*.md"
+    values:
+      layout: "default"

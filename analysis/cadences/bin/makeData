@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+# vim: ts=3
+#
+# makeData -- Generate the data for the cadence browser (analysis/cadences).
+#
+# Runs humlib's autocadence on every **kern score in the corpus and writes,
+# into the output directory:
+#
+#   <id>.json   For each score: the autocadence-annotated Humdrum data and
+#               its list of measures, each with the verovio ids that select
+#               it for rendering.
+#   index.json  Every cadence label with the places it occurs, plus the
+#               title, composer and completeness of each score and the
+#               metadata the page filters by (year, clefs, key signature,
+#               final, poetic genre, basso continuo), taken from the
+#               website's settings indexes (data/indexes/*-settings.aton).
+#
+# The cadences are read from the annotated scores, and checked against
+# "autocadence -i" so that the page shows exactly what autocadence reports.
+#
+# Usage: bin/makeData --corpus DIR --autocadence PATH [--output DIR] [--jobs N]
+#            [--indexes DIR]
+#
+
+import argparse
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+
+# One line of autocadence -i output, such as
+# cvf=Ct<TAB>cadence=Evaded Clausula Vera\nZZZ<TAB>M=12<TAB>file=/path/piece.krn
+INFO_RE = re.compile(r"^cvf=([^\t]*)\tcadence=(.*?)\\nZZZ\tM=(-?\d+)\tfile=(.*)$")
+
+# A barline field with a measure number, as in HumdrumFileBase::getMeasureNumber().
+BAR_RE = re.compile(r"^=[^\d]*(\d+)")
+
+# Catalog number at the start of a score's filename, such as Trm1204a.
+ID_RE = re.compile(r"^(T[a-z]{2}\d+[a-z]?)(?:-|\.krn$)")
+
+# The website's settings indexes, and the poetic genre (source work) of
+# each catalog-number prefix, as in PrepareGlobalTassoObjects() in
+# scripts/scripts-common.js.
+SETTINGS_FILES = ("rime-settings.aton", "gerusalemme-settings.aton",
+		"aminta-settings.aton", "other-settings.aton")
+GENRES = {
+	"Trm": "Rime",
+	"Tsg": "Gerusalemme liberata",
+	"Tam": "Aminta",
+	"Tec": "Ecloghe",
+	"Tri": "Rinaldo",
+	"Tbv": "Lagrime",
+	"Trt": "Re Torrismondo",
+	"Tco": "Gerusalemme conquistata",
+}
+
+
+
+##############################
+##
+## Humdrum parsing
+##
+
+def lo_text(token):
+	"""Return the t= parameter of a layout (!LO:) comment, with literal \\n
+	line breaks turned into spaces."""
+	m = re.search(r":t=([^:]*)", token)
+	if not m:
+		return ""
+	return " ".join(m.group(1).replace("\\n", " ").split())
+
+
+def parse_score(text):
+	"""Return (measures, cadences) for autocadence score output.
+
+	measures lists the measures that contain data, in score order, as
+	[number, first_id, last_id]: the measure number as autocadence counts
+	it, and the first and last verovio measure ids for that number (a
+	number can span several barline-delimited verovio measures).  Verovio
+	names each measure "measure-L<line>" after the barline that starts it,
+	except the first, which is always measure-L1.
+
+	cadences lists (label, index into measures) for each cadence label;
+	autocadence places a label just before the data line it belongs to."""
+	measures = []
+	cadences = []
+	pending = []
+	number = -1        # as in Tool_autocadence::prepareMeasureNumbers()
+	measure_id = "measure-L1"
+	seen_data = False
+	for lineno, line in enumerate(text.split("\n"), start=1):
+		if not line:
+			continue
+		if line.startswith("!!"):
+			if line.startswith("!!LO:") and ":cadence:" in line:
+				pending.append(lo_text(line))
+			continue
+		if line.startswith("="):
+			numbers = [int(m.group(1)) for token in line.split("\t")
+					if (m := BAR_RE.match(token))]
+			if numbers:
+				number = numbers[0]
+			else:
+				number = 1 if number < 0 else number + 1
+			if seen_data:
+				measure_id = f"measure-L{lineno}"
+			continue
+		if line[0] in "!*":
+			continue
+		seen_data = True
+		if measures and measures[-1][0] == number:
+			measures[-1][2] = measure_id
+		else:
+			measures.append([number, measure_id, measure_id])
+		for label in pending:
+			cadences.append((label, len(measures) - 1))
+		pending = []
+	if pending:
+		raise ValueError(f"cadence labels after the last data line: {pending}")
+	return measures, cadences
+
+
+def reference_records(path):
+	"""Title, composer and completeness of a score.  A score is incomplete
+	when !!!complete: N comes before the score starts, as in the CVF lab
+	and time_autocadence.sh."""
+	title = ""
+	composer = ""
+	complete = True
+	started = False
+	with open(path, encoding="utf-8", errors="replace") as f:
+		for line in f:
+			if line.startswith("**"):
+				started = True
+			elif not started and re.match(r"^!!!complete:\s*N\s*$", line):
+				complete = False
+			elif not title and line.startswith("!!!OTL:"):
+				title = line[7:].strip()
+			elif not composer and line.startswith("!!!COM:"):
+				composer = line[7:].strip()
+	return {"title": title, "composer": composer, "complete": complete}
+
+
+
+##############################
+##
+## Settings metadata
+##
+
+def read_settings(path):
+	"""Catalog number -> fields of each SETTING entry of an ATON index.
+	Only the first line of the entry's own fields is kept: nested blocks
+	(VERSES, TRANSLATION) and multi-line values are skipped."""
+	entries = {}
+	entry = None
+	depth = 0
+	with open(path, encoding="utf-8") as f:
+		for line in f:
+			m = re.match(r"^@@(BEGIN|END):\s*(\S+)", line)
+			if m:
+				if m.group(1) == "BEGIN":
+					depth += 1
+					if depth == 1 and m.group(2) == "SETTING":
+						entry = {}
+				else:
+					if depth == 1 and entry is not None:
+						if entry.get("CATALOGNUM"):
+							entries[entry["CATALOGNUM"]] = entry
+						entry = None
+					depth = max(0, depth - 1)
+			elif entry is not None and depth == 1:
+				m = re.match(r"^@([A-Z][A-Z0-9_]*):\s*(.*?)\s*$", line)
+				if m:
+					entry.setdefault(m.group(1), m.group(2))
+	return entries
+
+
+def key_signature(value):
+	"""OKEYSIG as shown to readers: "-" (none) becomes "none" and "b-e-"
+	becomes "B♭ E♭"; an empty or unknown value is None."""
+	if value == "-":
+		return "none"
+	pairs = re.findall(r"([a-g])([-#n]+)", value)
+	if not pairs or "".join(a + b for a, b in pairs) != value:
+		return None
+	accidentals = {"-": "♭", "#": "♯", "n": "♮"}
+	return " ".join(letter.upper() + "".join(accidentals[c] for c in signs)
+			for letter, signs in pairs)
+
+
+def final_pitch(value):
+	"""FINAL without the bracketed sounding pitches that come before it,
+	as on the Browse page: "(G)(G)G" is G and "(C)F" is F.  A bracketed
+	final alone, such as "(F)", is that final."""
+	final = re.sub(r"^(?:\([^)]*\)\s*)+(?=\S)", "", value).strip()
+	final = final.strip("()").strip()
+	return final.replace("Bb", "B-") or None
+
+
+def metadata(id_, entry):
+	"""The fields the page filters by, from a settings entry (or None for
+	a score that is not in the indexes)."""
+	genre = GENRES.get(id_[:3])
+	if entry is None:
+		return {"genre": genre, "year": None, "clefs": None, "keysig": None,
+				"final": None, "continuo": None}
+	year = re.search(r"\b(1[5-7]\d\d)\b", entry.get("PRINCEPSYEAR", ""))
+	voices = entry.get("OVOICES", "")
+	return {
+		"genre": genre,
+		"year": int(year.group(1)) if year else None,
+		"clefs": entry.get("OCLEFS") or None,
+		"keysig": key_signature(entry.get("OKEYSIG", "")),
+		"final": final_pitch(entry.get("FINAL", "")),
+		"continuo": bool(re.search(r"bc", voices, re.I)) if voices else None,
+	}
+
+
+
+##############################
+##
+## Analysis
+##
+
+def run(cmd):
+	proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
+	if proc.returncode != 0:
+		raise RuntimeError(f"{' '.join(cmd)} failed: {proc.stderr.strip()}")
+	return proc.stdout
+
+
+def analyze(path, autocadence):
+	"""Annotated score, measures and cadences of one score, checked against
+	the cadence list from autocadence -i."""
+	annotated = run([autocadence, str(path)])
+	measures, cadences = parse_score(annotated)
+	info = run([autocadence, "-i", str(path)])
+	expected = Counter((m.group(2), int(m.group(3)))
+			for line in info.split("\n") if (m := INFO_RE.match(line)))
+	found = Counter((label, measures[index][0]) for label, index in cadences)
+	if found != expected:
+		def first(counter):
+			return sorted(counter.elements(), key=lambda c: (c[1], c[0]))[:3]
+		raise ValueError(f"{path.name}: cadences in the score do not match autocadence -i"
+				f" (label, measure): only in the score {first(found - expected)},"
+				f" only in -i {first(expected - found)}")
+	return {"humdrum": annotated, "measures": measures}, cadences
+
+
+def git_version(directory):
+	"""Commit of a git checkout (with -dirty when it has local changes),
+	or None when it is not one."""
+	proc = subprocess.run(["git", "-C", str(directory), "describe", "--always", "--dirty"],
+			capture_output=True, text=True)
+	return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+
+##############################
+##
+## Output
+##
+
+def write_json(path, data):
+	with open(path, "w", encoding="utf-8") as f:
+		json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+
+
+def foreign_files(output):
+	"""Files in an existing output directory that this script does not
+	write.  The directory is only replaced when there are none, so a
+	mistaken --output cannot delete anything else."""
+	if not output.exists():
+		return []
+	if not output.is_dir():
+		return [output.name]
+	return [p.name for p in output.iterdir() if not (p.is_file() and p.suffix == ".json")]
+
+
+def replace_directory(output, build):
+	"""Move the finished build directory into place."""
+	if output.exists():
+		old = output.with_name(output.name + ".old")
+		shutil.rmtree(old, ignore_errors=True)
+		output.rename(old)
+		build.rename(output)
+		shutil.rmtree(old)
+	else:
+		build.rename(output)
+
+
+
+##############################
+##
+## main
+##
+
+def main():
+	parser = argparse.ArgumentParser(description="Generate data for the cadence browser")
+	parser.add_argument("--corpus", required=True, help="tasso-scores checkout")
+	parser.add_argument("--autocadence", required=True, help="humlib autocadence binary")
+	parser.add_argument("--output", default="data", help="output directory (default: data)")
+	parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
+	parser.add_argument("--indexes", default=str(Path(__file__).resolve().parents[3] / "data" / "indexes"),
+			help="the website's data/indexes directory (default: the one in this checkout)")
+	args = parser.parse_args()
+
+	corpus = Path(args.corpus).resolve()
+	autocadence = str(Path(args.autocadence).resolve())
+	output = Path(args.output).resolve()
+	if not corpus.is_dir():
+		sys.exit(f"makeData: corpus not found: {corpus}")
+	if not os.access(autocadence, os.X_OK):
+		sys.exit(f"makeData: cannot execute {autocadence}")
+	settings = {}
+	for name in SETTINGS_FILES:
+		path = Path(args.indexes) / name
+		if not path.is_file():
+			sys.exit(f"makeData: settings index not found: {path}")
+		settings.update(read_settings(path))
+	foreign = foreign_files(output)
+	if foreign:
+		sys.exit(f"makeData: {output} holds files that makeData does not write,"
+				f" such as {foreign[0]}; choose another --output")
+
+	files = sorted(corpus.rglob("*.krn"))
+	ids = {}
+	for path in files:
+		m = ID_RE.match(path.name)
+		if not m:
+			sys.exit(f"makeData: no catalog number in filename: {path}")
+		if m.group(1) in ids:
+			sys.exit(f"makeData: {m.group(1)} is both {ids[m.group(1)]} and {path}")
+		ids[m.group(1)] = path
+	if not ids:
+		sys.exit(f"makeData: no .krn files in {corpus}")
+
+	try:
+		with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+			results = dict(zip(ids, pool.map(lambda p: analyze(p, autocadence), ids.values())))
+	except (RuntimeError, ValueError) as err:
+		sys.exit(f"makeData: {err}")
+
+	build = output.with_name(output.name + ".build")
+	shutil.rmtree(build, ignore_errors=True)
+	build.mkdir(parents=True)
+
+	pieces = {}
+	places = {}   # label -> Counter of (id, measure index)
+	for id_, (score, cadences) in sorted(results.items()):
+		write_json(build / f"{id_}.json", score)
+		piece = reference_records(ids[id_])
+		entry = settings.get(id_)
+		if entry is None:
+			print(f"makeData: {id_} is not in the settings indexes", file=sys.stderr)
+		elif entry.get("COMPOSER"):
+			# The composer the page filters by, as on the Browse page.
+			piece["composer"] = entry["COMPOSER"]
+		piece.update(metadata(id_, entry))
+		pieces[id_] = piece
+		for label, index in cadences:
+			places.setdefault(label, Counter())[(id_, index)] += 1
+
+	write_json(build / "index.json", {
+		"generated": datetime.date.today().isoformat(),
+		"humlib": git_version(Path(autocadence).parent.parent),
+		"corpus": git_version(corpus),
+		"pieces": pieces,
+		# Each stop is [id, index into the score's measures, measure number,
+		# number of labels of this type in that measure].
+		"labels": [{
+			"label": label,
+			"stops": [[id_, index, results[id_][0]["measures"][index][0], count]
+					for (id_, index), count in sorted(counts.items())],
+		} for label, counts in sorted(places.items())],
+	})
+	replace_directory(output, build)
+
+	total = sum(sum(c.values()) for c in places.values())
+	print(f"makeData: {total} cadences of {len(places)} types in {len(pieces)} scores"
+			f" written to {output}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+	main()

@@ -94,7 +94,16 @@ data in spreadsheets for further use in analysis).
 	</td>
 </tr>
 
-<table>
+<tr>
+	<td>
+	<a href="cadences">Cadential analysis</a>
+	</td> 
+	<td>
+		Browse the cadences found in the scores by cadence type.
+	</td>
+</tr>
+
+</table>
 	
 
 <h2> Resources for music &amp; text analysis </h2>

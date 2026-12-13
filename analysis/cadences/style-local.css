@@ -1,0 +1,294 @@
+
+div#contents {
+	padding-left: 60px;
+	padding-right: 40px;
+	border-top-left-radius: 5px;
+	margin-top: 5px !important;
+	font-size: 1.35em;
+}
+
+/* Consecutive panels overlap their margins: 30px - 20px = 10px apart. */
+details.description,
+details.definitions {
+	margin-top: -20px;
+	margin-bottom: 30px;
+}
+
+details.description summary,
+details.definitions summary {
+	color: {{site.tab_color}};
+	cursor: pointer;
+}
+
+table.cadence-definitions {
+	border-collapse: collapse;
+	margin-top: 10px;
+	font-size: 0.85em;
+}
+
+table.cadence-definitions th,
+table.cadence-definitions td {
+	text-align: left;
+	vertical-align: top;
+	padding: 3px 20px 3px 0;
+}
+
+table.cadence-definitions th {
+	border-bottom: 1px solid #ccc;
+}
+
+/* One tbody per status (Realized, Evaded, Abandoned). */
+table.cadence-definitions tbody + tbody tr:first-child td {
+	border-top: 1px solid #ccc;
+	padding-top: 8px;
+}
+
+form.cadence-controls {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 10px 30px;
+	margin-bottom: 20px;
+}
+
+form.cadence-controls select,
+form.cadence-controls input {
+	font-size: inherit;
+}
+
+form.cadence-controls input[type="number"] {
+	width: 3.5em;
+}
+
+/* The filters: a panel with a grid of labeled menus (the piece on the
+   first row, its music on the second), under a row with the score count,
+   cadence type, complete-scores checkbox and reset button. */
+fieldset.cadence-filters {
+	flex-basis: 100%;
+	margin: 0;
+	padding: 12px 16px;
+	border: 1px solid #e6dfcc;
+	border-radius: 6px;
+	background: #faf8f2;
+	font-size: 0.8em;
+}
+
+/* The score count keeps the size of the text around the panel. */
+.filter-header {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 10px 30px;
+	margin-bottom: 12px;
+	padding-bottom: 10px;
+	border-bottom: 1px solid #e6dfcc;
+}
+
+.filter-header output.score-count {
+	font-size: 1.25em;
+}
+
+.filter-grid {
+	display: grid;
+	grid-template-columns: repeat(4, minmax(0, 1fr));
+	gap: 12px 20px;
+}
+
+.filter {
+	display: flex;
+	flex-direction: column;
+	gap: 3px;
+	min-width: 0;
+}
+
+.filter-years {
+	grid-column: span 2;
+}
+
+.filter-label {
+	font-size: 0.85em;
+	color: #6b6b6b;
+}
+
+.filter select {
+	width: 100%;
+}
+
+/* Reset filters goes at the right end of the first row. */
+.filter-header button {
+	margin-left: auto;
+	font-size: inherit;
+	cursor: pointer;
+}
+
+@media (max-width: 900px) {
+	.filter-grid {
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+	}
+}
+
+.year-range {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+}
+
+.year-range output {
+	min-width: 6em;
+	color: #6b6b6b;
+	font-variant-numeric: tabular-nums;
+}
+
+/* Two range inputs on top of each other.  Only their thumbs take the
+   pointer; the track and the chosen span between the thumbs are drawn
+   by the container, inset by half a thumb so they line up with them. */
+.range-slider {
+	--thumb: 16px;
+	--from: 0%;
+	--to: 100%;
+	position: relative;
+	flex: 1;
+	min-width: 120px;
+	height: 24px;
+	background:
+		linear-gradient(to right, #ccc var(--from), {{site.tab_color}} var(--from),
+			{{site.tab_color}} var(--to), #ccc var(--to))
+		center / calc(100% - var(--thumb)) 4px no-repeat;
+}
+
+.range-slider input[type="range"] {
+	position: absolute;
+	inset: 0;
+	width: 100%;
+	height: 100%;
+	margin: 0;
+	background: none;
+	pointer-events: none;
+	-webkit-appearance: none;
+	appearance: none;
+}
+
+.range-slider input[type="range"]::-webkit-slider-runnable-track {
+	height: 4px;
+	background: none;
+}
+
+.range-slider input[type="range"]::-moz-range-track {
+	height: 4px;
+	background: none;
+}
+
+.range-slider input[type="range"]::-webkit-slider-thumb {
+	-webkit-appearance: none;
+	appearance: none;
+	width: var(--thumb);
+	height: var(--thumb);
+	margin-top: calc((4px - var(--thumb)) / 2);
+	border: 2px solid {{site.button_color}};
+	border-radius: 50%;
+	background: white;
+	cursor: pointer;
+	pointer-events: auto;
+}
+
+.range-slider input[type="range"]::-moz-range-thumb {
+	box-sizing: border-box;
+	width: var(--thumb);
+	height: var(--thumb);
+	border: 2px solid {{site.button_color}};
+	border-radius: 50%;
+	background: white;
+	cursor: pointer;
+	pointer-events: auto;
+}
+
+.range-slider input[type="range"]:focus-visible {
+	outline: none;
+}
+
+.range-slider input[type="range"]:focus-visible::-webkit-slider-thumb {
+	outline: 2px solid {{site.button_color}};
+	outline-offset: 2px;
+}
+
+.range-slider input[type="range"]:focus-visible::-moz-range-thumb {
+	outline: 2px solid {{site.button_color}};
+	outline-offset: 2px;
+}
+
+nav.cadence-nav {
+	display: flex;
+	justify-content: center;
+	align-items: center;
+	gap: 15px;
+	flex-basis: 100%;
+}
+
+nav.cadence-nav output {
+	min-width: 7em;
+	text-align: center;
+	font-variant-numeric: tabular-nums;
+}
+
+nav.cadence-nav button {
+	background-color: {{site.button_color}};
+	color: {{site.button_text_color}};
+	font-family: {{site.button_font}};
+	font-size: inherit;
+	border: none;
+	border-radius: 10px;
+	padding: 2px 12px;
+	cursor: pointer;
+}
+
+nav.cadence-nav button:disabled {
+	opacity: 0.4;
+	cursor: default;
+}
+
+#cadence-figure {
+	margin: 0;
+}
+
+#cadence-figure figcaption {
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: space-between;
+	align-items: flex-start;
+	gap: 5px 30px;
+	margin-bottom: 10px;
+	line-height: 1.5;
+}
+
+/* Like a filter: a small label above its input, at the panel's size,
+   both at the right. */
+#cadence-figure label.cadence-context {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-end;
+	gap: 3px;
+	font-size: 0.8em;
+	line-height: normal;
+	white-space: nowrap;
+}
+
+#cadence-figure label.cadence-context input {
+	width: 3.5em;
+	font-size: inherit;
+}
+
+.cadence-score {
+	overflow-x: auto;
+}
+
+.cadence-score svg {
+	display: block;
+	max-width: 100%;
+	height: auto;
+}
+
+p.provenance {
+	margin-top: 40px;
+	font-size: 0.75em;
+	color: #777;
+}

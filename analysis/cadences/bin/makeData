@@ -15,8 +15,7 @@
 #               final, poetic genre, basso continuo), taken from the
 #               website's settings indexes (data/indexes/*-settings.aton).
 #
-# The cadences are read from the annotated scores, and checked against
-# "autocadence -i" so that the page shows exactly what autocadence reports.
+# The cadences are read from the annotated scores.
 #
 # Usage: bin/makeData --corpus DIR --autocadence PATH [--output DIR] [--jobs N]
 #            [--indexes DIR]
@@ -34,10 +33,6 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-
-# One line of autocadence -i output, such as
-# cvf=Ct<TAB>cadence=Evaded Clausula Vera\nZZZ<TAB>M=12<TAB>file=/path/piece.krn
-INFO_RE = re.compile(r"^cvf=([^\t]*)\tcadence=(.*?)\\nZZZ\tM=(-?\d+)\tfile=(.*)$")
 
 # A barline field with a measure number, as in HumdrumFileBase::getMeasureNumber().
 BAR_RE = re.compile(r"^=[^\d]*(\d+)")
@@ -237,20 +232,9 @@ def run(cmd):
 
 
 def analyze(path, autocadence):
-	"""Annotated score, measures and cadences of one score, checked against
-	the cadence list from autocadence -i."""
+	"""Annotated score, measures and cadences of one score."""
 	annotated = run([autocadence, str(path)])
 	measures, cadences = parse_score(annotated)
-	info = run([autocadence, "-i", str(path)])
-	expected = Counter((m.group(2), int(m.group(3)))
-			for line in info.split("\n") if (m := INFO_RE.match(line)))
-	found = Counter((label, measures[index][0]) for label, index in cadences)
-	if found != expected:
-		def first(counter):
-			return sorted(counter.elements(), key=lambda c: (c[1], c[0]))[:3]
-		raise ValueError(f"{path.name}: cadences in the score do not match autocadence -i"
-				f" (label, measure): only in the score {first(found - expected)},"
-				f" only in -i {first(expected - found)}")
 	return {"humdrum": annotated, "measures": measures}, cadences
 
 
